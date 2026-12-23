@@ -221,6 +221,10 @@ template <std::size_t... indices> struct connection {
       std::in_place_index_t<connection_index>) noexcept {
       return std::index_sequence<indices...>{};
     }
+    
+    static constexpr auto get_connection_indices() noexcept {
+      return std::index_sequence<indices...>{};
+    }
 
   private:
     template <typename... Qs>
