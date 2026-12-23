@@ -15,8 +15,9 @@ struct pass_base {
     template <class... A>
     apply(A &&...a) : T{std::forward<A>(a)...} { ++pass_base_layers; }
     int inits = 0;
-    template <typename Ctx>
-    void on_event(std::in_place_index_t<T::node_index>, init_t, Ctx &) {
+    using T::on_event;
+    template <typename S>
+    void on_event(std::index_sequence<T::node_index>, S *, const init_t &) {
       ++inits;
     }
   };
@@ -29,8 +30,8 @@ struct sized_pass {
     using T::T;
     using T::on_event;
     int expired = 0;
-    template <typename Ctx>
-    void on_event(std::in_place_index_t<T::node_index>, expire_t, Ctx &) {
+    template <typename S>
+    void on_event(std::index_sequence<T::node_index>, S *, const expire_t &) {
       ++expired;
     }
   };
@@ -79,7 +80,7 @@ template <int Id, typename... Ms> struct pass {
   };
 };
 
-using N = sg::node::apply<sg::detail::root>;
+using N = sg::node::apply<sg::dag_root::apply<sg::detail::root>>;
 template <typename L> using deps = typename L::dependencies;
 // Diamond: pass_base is applied once.
 static_assert(std::is_same_v<deps<sg::apply_each<N, sized_pass, named_pass>>,
@@ -100,32 +101,12 @@ static_assert(std::is_same_v<deps<sg::apply_each<N, once, uses_once, once>>,
   sg::type_list<once, uses_once>>);
 static_assert(std::is_aggregate_v<sized_pass> && std::is_aggregate_v<framed>);
 
-// One generic handler instead of named members: handle receives the CPO as
-// the tag for execute, and the event's own tag for on_event.
-struct generic {
-  template <typename T> struct apply : sg::node::apply<T, apply<T>> {
-    using base = sg::node::apply<T, apply<T>>;
-    template <class... A>
-    apply(generic, A &&...a) : base{std::forward<A>(a)...} {}
-    int runs = 0, inits = 0;
-    template <typename... A>
-    void handle(std::in_place_index_t<base::node_index>, sg::execute_t,
-      A &...) {
-      ++runs;
-    }
-    template <typename Ctx>
-    void handle(std::in_place_index_t<base::node_index>, init_t, Ctx &) {
-      ++inits;
-    }
-  };
-};
-
 int main() {
 
   sg::dag g{
     pass<0, sized_pass, named_pass>{}, tag_state{1}, tag_state{2},
-    pass<1, sized_pass, named_pass>{}, sg::connection<0>{},
-    pass<2, named_pass, framed>{},     sg::connection<1>{},
+    pass<1, sized_pass, named_pass>{}, sg::connection.upper_to<0>(),
+    pass<2, named_pass, framed>{},     sg::connection.upper_to<1>(),
     sg::node{}, sg::node{}};
   assert(pass_base_layers == 3);             // one per node
   assert((g.get_state<0, 1>()->value == 2)); // equal state types both kept
@@ -136,15 +117,5 @@ int main() {
   assert(g.get_node<0>()->expired == 0 && g.get_node<1>()->expired == 1);
   assert(g.get_node<2>()->expired == 1 && g.get_node<2>()->frames == 0);
   assert(g.get_node<2>()->label() == "c");
-  {
-    // handle serves nodes without named members; nodes without either are
-    // skipped.
-    sg::dag h{generic{}, sg::node{}, pass<0, sized_pass>{}, generic{}};
-    h.execute();
-    h.emit(init_t{});
-    assert(h.get_node<0>()->runs == 1 && h.get_node<3>()->runs == 1);
-    assert(h.get_node<0>()->inits == 1 && h.get_node<3>()->inits == 1);
-    assert(h.get_node<2>()->inits == 1);
-  }
   std::printf("ok\n");
 }

@@ -1,89 +1,97 @@
 #pragma once
 
-// Protocols a graph sends to its nodes, independent of any graph type.
+// Protocols a graph sends to its layers.
 //
-// A protocol is a CPO. Called on node I, it passes std::in_place_index<I>
-// first and tries, in order:
-//  1. the node's member of the same name: node.name(index, xs...);
-//  2. the node's generic handler: node.handle(index, tag, xs...), where tag
-//     is the CPO object itself, or the event tag for on_event;
-//  3. the protocol's default.
-// A new protocol is a new CPO; nodes that ignore it need nothing.
+// A protocol is a CPO called on a chain of layers with the address it is
+// for (std::index_sequence<node>, or <node, connection>) first:
+//   protocol(layers, address, args...)
+// It calls the member, layers.protocol(address, args...): overloads keyed
+// by address coexist along the chain (each layer writes using T::protocol),
+// the nearest layer at the address wins, and a layer goes down by calling
+// the protocol on T. Otherwise a free function found by ADL; otherwise the
+// protocol's default. Extending: inside, a state that forwards; outside, the
+// free function. The root of a graph kind declares each name deleted, so
+// using-declarations have something to name.
+//
+// Every layer's member for one protocol must have the same parameter list,
+// e.g. execute(address, S *self, Env env) with env by value: a nearer
+// layer's member hides a farther one at the same address only when they
+// match; otherwise both stay visible and the call is ambiguous.
+
+#include "env.hpp"
 
 #include <cstddef>
 #include <type_traits>
 #include <utility>
 
 namespace sg {
-namespace detail {
-template <typename T> struct is_in_place_index : std::false_type {};
-template <std::size_t I>
-struct is_in_place_index<std::in_place_index_t<I>> : std::true_type {};
-} // namespace detail
+namespace detail::protocol_cpo {
+void execute() = delete;
+void on_event() = delete;
 
-// The CPO types are public: handle receives them as tags.
+template <typename L, typename A, typename S, typename Env>
+concept execute_member =
+  requires(L &l, A a, S *s, Env e) { l.execute(a, s, e); };
+template <typename L, typename A, typename S, typename Env>
+concept execute_adl = requires(L &l, A a, S *s, Env e) { execute(l, a, s, e); };
 
 struct execute_t {
-  // Default: a node without execute does nothing.
-  template <typename Node, std::size_t I, typename... Args>
-  constexpr void operator()(
-    Node &node, std::in_place_index_t<I> index, Args &...args) const {
-    if constexpr (requires { node.execute(index, args...); })
-      node.execute(index, args...);
-    else if constexpr (requires { node.handle(index, *this, args...); })
-      node.handle(index, *this, args...);
+  // execute(layers, address, self, env) -> env for what runs after. A
+  // layer's execute that returns nothing leaves the env as it was; a node
+  // without execute does too.
+  template <typename L, typename A, typename S, typename Env>
+  constexpr auto operator()(L &layers, A a, S *self, Env env) const {
+    if constexpr (execute_member<L, A, S, Env>) {
+      if constexpr (std::is_void_v<decltype(layers.execute(a, self, env))>) {
+        layers.execute(a, self, env);
+        return env;
+      } else {
+        return layers.execute(a, self, std::move(env));
+      }
+    } else if constexpr (execute_adl<L, A, S, Env>) {
+      if constexpr (std::is_void_v<decltype(execute(layers, a, self, env))>) {
+        execute(layers, a, self, env);
+        return env;
+      } else {
+        return execute(layers, a, self, std::move(env));
+      }
+    } else {
+      return env;
+    }
   }
+};
+
+template <typename L, typename A, typename S, typename Tag, typename... Args>
+concept on_event_member = requires(L &l, A a, S *s, const Tag &t, Args &...xs) {
+  l.on_event(a, s, t, xs...);
+};
+template <typename L, typename A, typename S, typename Tag, typename... Args>
+concept on_event_adl = requires(L &l, A a, S *s, const Tag &t, Args &...xs) {
+  on_event(l, a, s, t, xs...);
 };
 
 struct on_event_t {
-  // Default: a node without a matching handler ignores the event.
-  template <typename Node, std::size_t I, typename Tag, typename... Args>
-  constexpr void operator()(Node &node, std::in_place_index_t<I> index,
-    const Tag &tag, Args &...args) const {
-    if constexpr (requires { node.on_event(index, tag, args...); })
-      node.on_event(index, tag, args...);
-    else if constexpr (requires { node.handle(index, tag, args...); })
-      node.handle(index, tag, args...);
+  // on_event(layers, address, self, tag, args...). Default: ignored.
+  template <typename L, typename A, typename S, typename Tag, typename... Args>
+  constexpr void operator()(
+    L &layers, A a, S *self, const Tag &tag, Args &...args) const {
+    if constexpr (on_event_member<L, A, S, Tag, Args...>)
+      layers.on_event(a, self, tag, args...);
+    else if constexpr (on_event_adl<L, A, S, Tag, Args...>)
+      on_event(layers, a, self, tag, args...);
   }
 };
+} // namespace detail::protocol_cpo
 
-struct enumerate_t {
-  // A graph: enumerate(g, f, outer...).
-  template <typename G, typename F, typename... Outer>
-    requires(!detail::is_in_place_index<std::remove_cvref_t<F>>::value) &&
-    requires(G &g, F &f, Outer &...outer) { g.enumerate(f, outer...); }
-  constexpr void operator()(G &g, F &&f, Outer &...outer) const {
-    g.enumerate(f, outer...);
-  }
+// The CPO types are public, so other code can name them.
+using execute_t = detail::protocol_cpo::execute_t;
+using on_event_t = detail::protocol_cpo::on_event_t;
 
-  // Node I that contains nodes, such as a nested graph. No default: a node
-  // without one is a leaf, and this overload does not exist for it.
-  template <typename Node, std::size_t I, typename F, typename... Outer>
-    requires requires(Node &node, F &f, Outer &...outer) {
-      node.enumerate(std::in_place_index<I>, f, outer...);
-    } || requires(Node &node, F &f, const enumerate_t &self, Outer &...outer) {
-      node.handle(std::in_place_index<I>, self, f, outer...);
-    }
-  constexpr void operator()(Node &node, std::in_place_index_t<I> index, F &&f,
-    Outer &...outer) const {
-    if constexpr (requires { node.enumerate(index, f, outer...); })
-      node.enumerate(index, f, outer...);
-    else
-      node.handle(index, *this, f, outer...);
-  }
-};
-
-// execute(node, std::in_place_index<I>, args...): runs node I.
+// execute(layers, address, self, env): runs what is at address and returns
+// the env for what runs after.
 inline constexpr execute_t execute{};
 
-// on_event(node, std::in_place_index<I>, tag, args...): delivers tag to
-// node I.
+// on_event(layers, address, self, tag, args...): delivers tag.
 inline constexpr on_event_t on_event{};
-
-// enumerate(g, f, outer...) visits the nodes of graph g in execution order as
-// f(ctx, outer...), where ctx describes the node. A node that contains nodes
-// is entered instead of visited, through enumerate(node, index, f, outer...,
-// ctx): outer contexts run from the outermost graph inwards.
-inline constexpr enumerate_t enumerate{};
 
 } // namespace sg
